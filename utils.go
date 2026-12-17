@@ -138,7 +138,7 @@ func parseTLSConfig(ctx context.Context, config Config) (*tls.Config, error) {
 	// version will be overwritten at compile time when building a release,
 	// so this should only be true when running in development mode.
 	if version == "(devel)" {
-		tlsConfig.InsecureSkipVerify = true
+		tlsConfig.InsecureSkipVerify = true // #nosec G402 -- development builds only
 	}
 
 	return tlsConfig, nil
