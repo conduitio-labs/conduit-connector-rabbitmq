@@ -35,6 +35,7 @@ pipelines:
     connectors:
       - id: example
         plugin: "rabbitmq"
+        type: source
         settings:
           # The name of the queue to consume from / publish to
           # Type: string
@@ -163,6 +164,7 @@ pipelines:
     connectors:
       - id: example
         plugin: "rabbitmq"
+        type: destination
         settings:
           # The name of the queue to consume from / publish to
           # Type: string
@@ -280,7 +282,7 @@ pipelines:
           # The routing key to use when publishing to an exchange
           # Type: string
           # Required: no
-          routingKey: "{{ index .Metadata "rabbitmq.routingKey" }}"
+          routingKey: "{{ index .Metadata \"rabbitmq.routingKey\" }}"
           # The path to the CA certificate to use for TLS
           # Type: string
           # Required: no
