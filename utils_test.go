@@ -17,16 +17,27 @@ package rabbitmq
 import (
 	"context"
 	"crypto/tls"
+	"os"
 	"testing"
 
 	"github.com/matryer/is"
 	"github.com/rabbitmq/amqp091-go"
 )
 
-const (
-	testURL    = "amqp://guest:guest@localhost:5672"
-	testURLTLS = "amqps://guest:guest@localhost:5671"
+// testURL and testURLTLS can be overridden with RABBITMQ_TEST_URL and
+// RABBITMQ_TEST_URL_TLS, for running next to another RabbitMQ.
+var (
+	testURL    = envOr("RABBITMQ_TEST_URL", "amqp://guest:guest@localhost:5672")
+	testURLTLS = envOr("RABBITMQ_TEST_URL_TLS", "amqps://guest:guest@localhost:5671")
 )
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+
+	return def
+}
 
 // setupQueueName creates a new topic name for the test and deletes it if it
 // exists, so that the test can start from a clean slate.
