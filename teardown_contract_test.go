@@ -29,6 +29,7 @@ import (
 	"github.com/conduitio/conduit-commons/config"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/matryer/is"
+	"github.com/rabbitmq/amqp091-go"
 )
 
 // AMQP method frames (class, method) the freezing proxy can stop on.
@@ -49,6 +50,10 @@ type freezeProxy struct {
 	target string
 	freeze amqpMethod
 
+	// clientGone is closed when a client connection to the proxy is closed.
+	clientGone chan struct{}
+	goneOnce   sync.Once
+
 	mu     sync.Mutex
 	conns  []net.Conn
 	frozen chan struct{}
@@ -61,7 +66,7 @@ func newFreezeProxy(t *testing.T, target string, freeze amqpMethod) *freezeProxy
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &freezeProxy{ln: ln, target: target, freeze: freeze, frozen: make(chan struct{})}
+	p := &freezeProxy{ln: ln, target: target, freeze: freeze, frozen: make(chan struct{}), clientGone: make(chan struct{})}
 	go p.serve()
 	t.Cleanup(func() {
 		_ = ln.Close()
@@ -91,7 +96,10 @@ func (p *freezeProxy) serve() {
 		p.mu.Lock()
 		p.conns = append(p.conns, c, up)
 		p.mu.Unlock()
-		go func() { _, _ = io.Copy(up, c) }()
+		go func() {
+			_, _ = io.Copy(up, c)
+			p.goneOnce.Do(func() { close(p.clientGone) })
+		}()
 		go p.downstream(c, up)
 	}
 }
@@ -313,4 +321,42 @@ func TestSource_BatchDefaultsStayPassthrough(t *testing.T) {
 
 	params := Connector.NewSpecification().SourceParams
 	is.Equal(params["sdk.batch.size"].Default, "0")
+}
+
+// TestSource_FailedOpenClosesConnection makes the broker reject the queue
+// declare (PRECONDITION_FAILED: the queue exists as durable) and checks that
+// the failed Open does not leave its connection open. The SDK does not promise
+// to call Teardown after a failed Open.
+func TestSource_FailedOpenClosesConnection(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	queueName := setupQueueName(t, is)
+
+	// Create the queue as durable through a direct connection.
+	conn, err := amqp091.Dial(testURL)
+	is.NoErr(err)
+	defer closeResource(is, conn)
+	ch, err := conn.Channel()
+	is.NoErr(err)
+	_, err = ch.QueueDeclare(queueName, true, false, false, false, nil)
+	is.NoErr(err)
+	defer deleteQueue(is, queueName, nil)
+
+	p := newFreezeProxy(t, strings.TrimPrefix(testURL, "amqp://guest:guest@"), amqpMethod{0, 0})
+	src := &Source{}
+	is.NoErr(sdk.Util.ParseConfig(ctx, config.Config{
+		"url":           "amqp://guest:guest@" + p.addr(),
+		"queue.name":    queueName,
+		"queue.durable": "false", // conflicts with the durable queue
+	}, &src.config, Connector.NewSpecification().SourceParams))
+
+	err = src.Open(ctx, nil)
+	is.True(err != nil)
+	is.True(src.conn == nil && src.ch == nil)
+
+	select {
+	case <-p.clientGone: // the socket was closed by the source
+	case <-time.After(5 * time.Second):
+		t.Fatal("failed Open left its connection open")
+	}
 }

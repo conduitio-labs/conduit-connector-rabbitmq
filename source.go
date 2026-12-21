@@ -75,6 +75,7 @@ func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) (err error) 
 
 	// A failed Open must not leave a connection behind: the SDK does not
 	// promise to call Teardown after a failed Open.
+	// guard: close-on-failed-open tests=TestSource_FailedOpenClosesConnection
 	defer func() {
 		if err != nil {
 			s.closeConn()
