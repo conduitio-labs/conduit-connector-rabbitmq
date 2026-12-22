@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
@@ -39,8 +40,20 @@ func (s *Source) Config() sdk.SourceConfig {
 	return &s.config
 }
 
+// NewSource returns the source wrapped in the SDK middleware.
+//
+// The source stays in passthrough mode (sdk.batch.size and sdk.batch.delay
+// default to 0), as in earlier releases. SDK v0.18 would otherwise default the
+// batch size to 100 and silently turn on read-ahead batching. Pinning the
+// defaults here also keeps connector.yaml and the README saying "0". Moving to
+// batching is a separate decision.
 func NewSource() sdk.Source {
-	return sdk.SourceWithMiddleware(&Source{})
+	s := &Source{}
+	batchSize, batchDelay := 0, time.Duration(0)
+	s.config.BatchSize = &batchSize
+	s.config.BatchDelay = &batchDelay
+
+	return sdk.SourceWithMiddleware(s)
 }
 
 func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) (err error) {
@@ -49,6 +62,25 @@ func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) (err error) 
 		return fmt.Errorf("failed to dial: %w", err)
 	}
 	sdk.Logger(ctx).Debug().Msg("connected to RabbitMQ")
+
+	// The channel, queue declare and consume calls wait for the server and
+	// have no ctx parameter. SDK v0.18 cancels this ctx at Teardown and skips
+	// our Teardown if Open has not returned within 30 s, so closing the
+	// connection on cancel is what lets a blocked call return.
+	conn := s.conn
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.CloseDeadline(time.Now().Add(time.Second))
+	})
+	defer stop()
+
+	// A failed Open must not leave a connection behind: the SDK does not
+	// promise to call Teardown after a failed Open.
+	// guard: close-on-failed-open tests=TestSource_FailedOpenClosesConnection
+	defer func() {
+		if err != nil {
+			s.closeConn()
+		}
+	}()
 
 	s.ch, err = s.conn.Channel()
 	if err != nil {
@@ -94,6 +126,19 @@ func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) (err error) 
 	return nil
 }
 
+// closeConn closes the channel and connection opened by Open. Closing the
+// connection makes RabbitMQ requeue every delivery that was not acked.
+func (s *Source) closeConn() {
+	if s.ch != nil {
+		_ = s.ch.Close()
+		s.ch = nil
+	}
+	if s.conn != nil {
+		_ = s.conn.Close()
+		s.conn = nil
+	}
+}
+
 func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 	var rec opencdc.Record
 
@@ -134,6 +179,8 @@ func (s *Source) Ack(_ context.Context, position opencdc.Position) error {
 		return fmt.Errorf("failed to parse position: %w", err)
 	}
 
+	// Invariant 1: a delivery is acked to RabbitMQ only here, after Conduit
+	// acked the record. Read never acks.
 	if err := s.ch.Ack(pos.DeliveryTag, false); err != nil {
 		return fmt.Errorf("failed to ack message: %w", err)
 	}
@@ -142,6 +189,8 @@ func (s *Source) Ack(_ context.Context, position opencdc.Position) error {
 }
 
 func (s *Source) Teardown(ctx context.Context) error {
+	// Invariant 1/3: Teardown never acks. Closing the channel and connection
+	// makes RabbitMQ requeue every unacked delivery for redelivery.
 	errs := make([]error, 0, 2)
 	if s.ch != nil {
 		if err := s.ch.Close(); err != nil {
